@@ -2011,13 +2011,23 @@ constexpr BoardProfile XTEINK_X4_PRO = {
     // Frontlight: dual warm/cold LEDC PWM with color temperature (NVS lightWarmValue/
     // lightColdValue/lightCT/lightBri/lightOn). Recovered from the OEM LEDC init (IROM
     // 0x420a2130 → helper 0x420a20c0): two channels — GPIO8 on LEDC ch4 and GPIO9 on ch5 —
-    // The original bring-up dump used 10 kHz; stock 7.0.8 passes 25 kHz / 10-bit to
-    // the frontlight initializer on the same pins. Use that directly recovered value.
     // Both channels are active-HIGH (init drives the pin LOW = off, brightness raises
     // duty).
     // GPIO8 is the hardware-confirmed cool channel and GPIO9 the warm channel;
     // FrontlightManager mixes them for color-temperature control.
-    {8, 25000, 10, true, 9},
+    //
+    // 10 kHz, and NOT the 25 kHz stock 7.0.8 passes to the same initializer, because
+    // this build does not clock LEDC the way stock does. Under FREEINK_FRONTLIGHT_LS
+    // the timer runs off RC_FAST (~17.5 MHz) so the PWM survives light sleep, and LEDC
+    // can only divide that down while freq * 2^bits fits inside it. 25 kHz * 1024 =
+    // 25.6 MHz does not fit: ledc_timer_config() returns ESP_FAIL, the channels are
+    // never attached, and the frontlight cannot be turned on at all, with no crash and
+    // no failed build. That is what 25 kHz shipped as in v1.11.1. 10 kHz * 1024 =
+    // 10.24 MHz fits, and keeps the full 10-bit range setBrightnessLevel's level-1
+    // night minimum and the gamma table are both tuned for. Stock affords 25 kHz by
+    // clocking LEDC from APB and letting the light die in sleep.
+    // The static_assert in FrontlightManager.cpp holds this pair to the constraint.
+    {8, 10000, 10, true, 9},
     NO_AUDIO,
     NO_LEDS,
     NO_FLIP,  // panel mount transform pending hardware; native SSD1677 scan is 800x480 landscape
@@ -2049,11 +2059,14 @@ constexpr BoardProfile XTEINK_X4_PRO = {
     // ADC button ladder — that earlier assumption was wrong; the ladder pins remain unconfirmed.
     {1},
     0,  // displayControllerVariant: filled by the boot probe
-    // Bezel overlap: the panel sits recessed, and 7px is the empirically-tuned
-    // side inset that keeps an edge-hugging scroll indicator visible (was the
-    // firmware's hardcoded X4 Pro scrollbar inset); top/bottom keep the X4
-    // historical values pending measurement.
-    {9, 7, 3, 7},
+    // Bezel overlap, measured on real hardware (2026-08-26) with the BEZEL
+    // ruler app: the glass hides 10 rows at the top, 1 column each side, and
+    // nothing at the bottom -- the panel sits shifted toward its bottom flex
+    // cable. Per-unit variance is real (upstream #618 measured 5-11 hidden
+    // top rows across X4 units), so a unit that still clips should be
+    // re-measured with the ruler rather than padded blindly. The old side
+    // value (7) was a scrollbar-aesthetics constant, not a measurement.
+    {10, 1, 0, 1},
     true};  // batteryChargeStatusActiveHigh: GPIO21 STAT is driven HIGH while charging
 
 // --- Xteink X4 Classic (X4C) — ESP32-S3, 800x480 EPD, NO touch, NO frontlight ---

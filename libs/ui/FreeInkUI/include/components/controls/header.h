@@ -24,6 +24,24 @@ struct HeaderStatusProps {
   bool clockCentered = false;
 };
 
+// The trailing button's distance from the band's right edge.
+constexpr int16_t kHeaderTrailingInset = 12;
+
+// Where header() put the things in its band, for code that draws beside them.
+// A caller that places its own word in the band (a count, a pill) reads its
+// row from here instead of working the row out again: two pieces of code that
+// each find "the middle of the band" find two different middles.
+struct HeaderLayout {
+  Rect leading{};  // the leading button's box; width 0 when there is none
+  Rect title{};    // the rect the title is laid out in (alignment applied by its style)
+  // Where a caller's left-aligned word may start: after the leading button, by
+  // the arithmetic a left-aligned title uses, so it equals title.x when the
+  // title is left-aligned. A centred title keeps the whole band, which makes
+  // its title.x the band's margin, under the leading button: start there and
+  // the word is drawn over the button.
+  int16_t textLeft = 0;
+};
+
 struct HeaderProps {
   const char* title = nullptr;
   const char* subtitle = nullptr;
@@ -44,6 +62,10 @@ struct HeaderProps {
   int16_t leadingValue = 0;
   StyleSet leadingStyles{};
   uint8_t leadingRadius = 0;
+  // The leading button's distance from the band's left edge. The trailing
+  // button keeps kHeaderTrailingInset from the right; a band that wants the
+  // two to mirror sets this to it.
+  int16_t leadingInset = 4;
   // Trailing action button on the right edge (a "Save"/"Done" mirroring the
   // leading back button). Label, icon, or both. Occupies the same slot as
   // rightLabel — set one or the other.
@@ -91,10 +113,13 @@ struct HeaderProps {
   // How far the band's background and border extend past `rect` on each side,
   // so the chrome can span the screen while the content stays inset.
   Insets bleed{};
+  // Filled with the layout header() used, when set. See HeaderLayout.
+  HeaderLayout* layoutOut = nullptr;
 };
 
 template <size_t MaxInteractions>
 void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) {
+  if (props.layoutOut) *props.layoutOut = HeaderLayout{};
   StyleSet styles = props.styles.unset() ? defaultPopupStyles() : props.styles;
   const BoxStyle& style = styles.resolve(StateNormal);
   const Rect chrome{static_cast<int16_t>(rect.x - props.bleed.left), static_cast<int16_t>(rect.y - props.bleed.top),
@@ -161,6 +186,10 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
     if (maxWidth < content.width) content.width = maxWidth;
   }
 
+  // How far a left-aligned title starts past the content's left edge to clear
+  // the leading button. Worked out whatever the title's alignment, because a
+  // caller drawing its own words beside the button needs it either way.
+  int16_t leadingInset = 0;
   const BitmapRef leading = props.leadingIcon ? props.leadingIcon : resolveBitmap(frame.assets(), props.leadingIconAsset);
   if (leading && props.leadingAction != NO_ACTION) {
     const int16_t btn =
@@ -172,22 +201,27 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
     back.styles = props.leadingStyles;
     back.radius = props.leadingRadius;
     back.minTouchSize = props.minTouchSize;
-    button(frame,
-           Rect{static_cast<int16_t>(rect.x + 4), static_cast<int16_t>(rect.y + 4 + props.actionOffsetY), btn, btn},
-           back);
+    const Rect backBox{static_cast<int16_t>(rect.x + props.leadingInset),
+                       static_cast<int16_t>(rect.y + 4 + props.actionOffsetY), btn, btn};
+    button(frame, backBox, back);
+    if (props.layoutOut) props.layoutOut->leading = backBox;
     // The button replaces the side padding at the leading edge rather than
-    // stacking on top of it, and a non-centered title tucks in just right of
-    // the icon's ink: the icon centers in the square, so anchoring on the
-    // (usually invisible) button box would leave (btn - icon)/2 of dead
-    // space. A centered title keeps the full band so it lines up across
-    // screens with and without a back button.
-    if (!centeredTitle) {
-      const int16_t iconEnd = static_cast<int16_t>(4 + (btn + leading.width) / 2);
-      const int16_t inset = static_cast<int16_t>(iconEnd + 6 - sidePad);
-      if (inset > 0) {
-        content.x = static_cast<int16_t>(content.x + inset);
-        content.width = static_cast<int16_t>(content.width - inset);
-      }
+    // stacking on top of it. A non-centered title tucks in just right of a
+    // bare icon's ink, since its button box is invisible and anchoring on it
+    // would leave (btn - icon)/2 of dead space; a button that draws a fill or
+    // an outline is ink in the band, so the title starts after its box. A
+    // centered title keeps the full band so it lines up across screens with
+    // and without a back button.
+    const StyleSet face = props.leadingStyles.unset() ? defaultButtonStyles() : props.leadingStyles;
+    const bool drawn = face.normal.background.kind != PaintKind::None ||
+                       (face.normal.borderWidth > 0 && face.normal.border.kind != PaintKind::None);
+    const int16_t iconEnd = drawn ? static_cast<int16_t>(props.leadingInset + btn)
+                                  : static_cast<int16_t>(props.leadingInset + (btn + leading.width) / 2);
+    const int16_t inset = static_cast<int16_t>(iconEnd + 6 - sidePad);
+    if (inset > 0) leadingInset = inset;
+    if (!centeredTitle && leadingInset > 0) {
+      content.x = static_cast<int16_t>(content.x + leadingInset);
+      content.width = static_cast<int16_t>(content.width - leadingInset);
     }
   }
   const BitmapRef trailing =
@@ -203,7 +237,7 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
     }
     // The battery sits in the corner headroom above this row, so the
     // trailing buttons keep the right edge.
-    const int16_t trailingAnchor = static_cast<int16_t>(rect.right() - 12);
+    const int16_t trailingAnchor = static_cast<int16_t>(rect.right() - kHeaderTrailingInset);
     const int16_t trailingY = static_cast<int16_t>(rect.y + 4 + props.actionOffsetY);
     ButtonProps action;
     action.label = props.trailingLabel;
@@ -236,6 +270,11 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
   // align); `centered` remains the navHeader convenience override.
   TextStyle titleStyle = props.titleText;
   if (props.centered) titleStyle.align = TextAlign::Center;
+  if (props.layoutOut) {
+    props.layoutOut->title =
+        Rect{content.x, static_cast<int16_t>(content.y + props.titleOffsetY), content.width, content.height};
+    props.layoutOut->textLeft = static_cast<int16_t>(content.x + (centeredTitle ? leadingInset : 0));
+  }
   if (props.title) {
     int16_t titleY = static_cast<int16_t>(content.y + props.titleOffsetY);
     Rect titleRect{content.x, titleY, content.width, content.height};

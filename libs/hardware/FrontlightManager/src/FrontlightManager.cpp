@@ -14,6 +14,7 @@
 #include "FrontlightManager.h"
 #ifdef FREEINK_FRONTLIGHT_LS
 #include <driver/ledc.h>
+#include <soc/clk_tree_defs.h>
 // esp_sleep_sub_mode_config lives in a private IDF header (no public API exists
 // for balancing the refcounted RC_FAST keep-on the LEDC driver takes for
 // KEEP_ALIVE channels — the driver manages it through this same header). Pinned
@@ -97,12 +98,38 @@ uint32_t physicalDuty(uint32_t logicalDuty, uint32_t full, bool activeHigh) {
 // sleep current), mark the
 // channels KEEP_ALIVE, and disable the GPIO sleep-isolation override on the
 // output pins (a documented gotcha: sleep entry reconfigures the pad and kills
-// the PWM even when the clock survives). RC_FAST at 10 kHz supports up to
-// 10-bit resolution (17.5 MHz / 10 kHz = 1750 >= 1024), so the board profiles'
-// full duty range — including setBrightnessLevel's level-1 minimum step — stays
-// expressible. Uses the IDF driver directly (fixed LEDC_TIMER_0 + the channel
-// ids below) because the Arduino helpers don't expose sleep_mode; safe here
-// because frontlight boards using this flag have no other LEDC consumer.
+// the PWM even when the clock survives).
+// Uses the IDF driver directly (fixed LEDC_TIMER_0 + the channel ids below)
+// because the Arduino helpers don't expose sleep_mode; safe here because
+// frontlight boards using this flag have no other LEDC consumer.
+//
+// RC_FAST also bounds which (frequency, resolution) pairs exist at all. LEDC
+// forms its divisor as (clk << 8) / (freq * 2^bits) and rejects any result at
+// or below 255 (LEDC_IS_DIV_INVALID), so a pair is achievable exactly while
+// freq * 2^bits stays within the clock. Miss it and ledc_timer_config()
+// returns ESP_FAIL, attachChannel() below leaves the channels unattached, and
+// the frontlight cannot be turned on AT ALL: no crash, no failed build, every
+// UI control still moving and the sun icon still toggling. That shipped on the
+// X4 Pro in v1.11.1, when an upstream profile edit took its frequency from
+// 10 kHz to 25 kHz and 25 kHz * 1024 = 25.6 MHz stopped fitting in 17.5 MHz.
+// Hardware is the worst place to find this, so the build refuses the pair.
+constexpr bool fitsRcFast(const uint32_t freq, const uint8_t bits) {
+  // <= is the conservative form: equality yields divisor 256, one above the
+  // reject threshold. The true boundary is 256/255 higher, and the driver
+  // divides by a CALIBRATED RC_FAST that drifts from this nominal figure, so
+  // the extra 0.4% is not worth claiming.
+  return (static_cast<uint64_t>(freq) << bits) <= SOC_CLK_RC_FAST_FREQ_APPROX;
+}
+// Scoped to the profile this build ships, and only when it drives LEDC pins: a
+// PMIC frontlight (viaPm1Pwm) and a board with none never reach the timer.
+static_assert(BoardConfig::DEFAULT_DEVICE.frontlight.gpio == BoardConfig::PIN_UNASSIGNED ||
+                  BoardConfig::DEFAULT_DEVICE.frontlight.viaPm1Pwm ||
+                  fitsRcFast(BoardConfig::DEFAULT_DEVICE.frontlight.pwmFrequency,
+                             BoardConfig::DEFAULT_DEVICE.frontlight.pwmResolutionBits),
+              "FREEINK_FRONTLIGHT_LS: this board's frontlight pwmFrequency * 2^pwmResolutionBits "
+              "exceeds RC_FAST, so LEDC cannot attach the channels and the light would never turn "
+              "on. Lower the frequency or the resolution in its BoardConfig profile.");
+
 bool attachChannel(int8_t gpio, uint8_t ch, uint32_t freq, uint8_t bits) {
   ledc_timer_config_t timer = {};
   timer.speed_mode = LEDC_LOW_SPEED_MODE;
@@ -111,8 +138,13 @@ bool attachChannel(int8_t gpio, uint8_t ch, uint32_t freq, uint8_t bits) {
   timer.freq_hz = freq;
   timer.clk_cfg = LEDC_USE_RC_FAST_CLK;
   if (ledc_timer_config(&timer) != ESP_OK) {
-    // freq/bits exceed RC_FAST — leave the light unconfigured rather than
-    // silently falling back to a clock that freezes in light sleep.
+    // Unreachable for the shipped profile (the static_assert above), so this is
+    // the belt for a runtime-selected board. Say WHY: begin()'s ok=0 on its own
+    // names no cause, which is most of why this one reached two published
+    // releases with a session reading the log on an affected device.
+    LOG_ERR("FrontlightMgr", "RC_FAST cannot clock %u Hz at %u-bit (needs %llu Hz <= %u); light stays dark", freq,
+            bits, static_cast<unsigned long long>(static_cast<uint64_t>(freq) << bits),
+            static_cast<unsigned>(SOC_CLK_RC_FAST_FREQ_APPROX));
     return false;
   }
   ledc_channel_config_t chan = {};
@@ -180,14 +212,14 @@ void parkPinForSleep(int8_t gpio, uint8_t ch, bool activeHigh) {
 }  // namespace
 #endif
 
-void FrontlightManager::begin() {
+bool FrontlightManager::begin() {
 #if FREEINK_CAP_FRONTLIGHT
   const auto& fl = BoardConfig::ACTIVE.frontlight;
 #if FREEINK_DEVICE_EEGO_A4
   const auto& i2c = BoardConfig::ACTIVE.i2cFrontlight;
   if (BoardConfig::ACTIVE.board == BoardConfig::Board::EegoA4 &&
       i2c.controller == BoardConfig::I2cFrontlightController::Lm3630a) {
-    if (i2c.sda < 0 || i2c.scl < 0 || i2c.enable < 0 || i2c.address == 0) return;
+    if (i2c.sda < 0 || i2c.scl < 0 || i2c.enable < 0 || i2c.address == 0) return false;
     const freeink::I2cBusLock busLock;  // the touch controller may still be booting on this bus
     Wire.begin(i2c.sda, i2c.scl, i2c.i2cHz);
     Wire.setTimeOut(256);
@@ -203,16 +235,16 @@ void FrontlightManager::begin() {
     Wire.beginTransmission(i2c.address);
     const bool detected = Wire.endTransmission() == 0;
     digitalWrite(i2c.enable, LOW);
-    if (!detected) return;
+    if (!detected) return false;
     // The controller is fitted on some unlit units too; stock lists those.
     uint32_t uid = 0;
     if (freeink::readEegoA4Uid(uid) && freeink::eegoA4UidHasNoFrontlight(uid)) {
-      return;
+      return false;
     }
 
     _begun = true;
     _brightness = 0;
-    return;
+    return true;
   }
 #endif
 #if FREEINK_DEVICE_PICCO
@@ -220,17 +252,17 @@ void FrontlightManager::begin() {
     const auto& i2c = BoardConfig::ACTIVE.i2cFrontlight;
     if (BoardConfig::ACTIVE.board == BoardConfig::Board::Picco &&
         i2c.controller == BoardConfig::I2cFrontlightController::PiccoDualLed) {
-      if (i2c.sda < 0 || i2c.scl < 0 || i2c.address == 0) return;
+      if (i2c.sda < 0 || i2c.scl < 0 || i2c.address == 0) return false;
       Wire.begin(i2c.sda, i2c.scl, i2c.i2cHz);
       Wire.setTimeOut(256);
       // Shared I2C bus (with touch); no dedicated enable GPIO. Probe the operating
       // address so an absent/unexpected part is not exposed as a capability.
       Wire.beginTransmission(i2c.address);
-      if (Wire.endTransmission() != 0) return;
+      if (Wire.endTransmission() != 0) return false;
       _begun = true;
       _brightness = 0;
       _i2cConfigured = false;
-      return;
+      return true;
     }
   }
 #endif
@@ -238,9 +270,9 @@ void FrontlightManager::begin() {
     pm1FrontlightAttach(fl.pwmFrequency);
     _begun = true;
     setBrightness(0);
-    return;
+    return true;
   }
-  if (fl.gpio == BoardConfig::PIN_UNASSIGNED) return;
+  if (fl.gpio == BoardConfig::PIN_UNASSIGNED) return false;
 
   // prepareForDeepSleep() latched these pads at the LED's off level, and the
   // hold survives the wake reset. Release it before LEDC claims the pins, or the
@@ -284,6 +316,9 @@ void FrontlightManager::begin() {
   _begun = true;
   setBrightness(0);
   LOG_INF("FrontlightMgr", "begin: attached gpio=%d warm=%d ok=%d", fl.gpio, fl.gpioWarm, attachOk ? 1 : 0);
+  return attachOk;
+#else
+  return false;
 #endif
 }
 

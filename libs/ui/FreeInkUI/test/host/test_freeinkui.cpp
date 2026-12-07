@@ -56,6 +56,7 @@ class FakeDrawTarget : public DrawTarget {
     TextAlign align = TextAlign::Left;
     const uint8_t* bitmapData = nullptr;
     bool bold = false;
+    char text[8]{};  // the first bytes of a text run, for asserting on a key cap
   };
 
   Op ops[256]{};
@@ -64,14 +65,27 @@ class FakeDrawTarget : public DrawTarget {
   bool drewForbiddenLabel = false;
   int16_t charWidth = 6;
   int16_t boldCharWidth = 0;
+  // One letter drawn wider than the rest, as a face's "W" is.
+  char wideChar = 0;
+  int16_t wideCharWidth = 0;
+  // A narrower cut in one slot, for a component that steps down.
+  FontId narrowFont = 0xFF;
+  int16_t narrowCharWidth = 0;
   int16_t lineH = 12;
   int16_t fontLineH[DisplayTarget::FONT_SLOTS]{};
 
   Size measureText(FontId font, const char* text, TextStyle style) const override {
     if (text != nullptr && std::strcmp(text, "must-not-measure") == 0)
       measuredForbiddenLabel = true;
-    const int16_t width = style.bold && boldCharWidth > 0 ? boldCharWidth : charWidth;
-    return Size{static_cast<int16_t>(width * static_cast<int16_t>(std::strlen(text))), lineHeight(font)};
+    int16_t width = style.bold && boldCharWidth > 0 ? boldCharWidth : charWidth;
+    if (font == narrowFont && narrowCharWidth > 0) width = narrowCharWidth;
+    int16_t total = static_cast<int16_t>(width * static_cast<int16_t>(std::strlen(text)));
+    if (wideChar != 0 && font != narrowFont) {
+      for (const char* c = text; *c; ++c) {
+        if (*c == wideChar) total = static_cast<int16_t>(total + wideCharWidth - width);
+      }
+    }
+    return Size{total, lineHeight(font)};
   }
   int16_t lineHeight(FontId font) const override {
     return font < DisplayTarget::FONT_SLOTS && fontLineH[font] > 0 ? fontLineH[font] : lineH;
@@ -98,6 +112,7 @@ class FakeDrawTarget : public DrawTarget {
       ops[opCount - 1].font = style.font;
       ops[opCount - 1].align = style.align;
       ops[opCount - 1].bold = style.bold;
+      if (text != nullptr) std::strncpy(ops[opCount - 1].text, text, sizeof(ops[opCount - 1].text) - 1);
     }
   }
   void bitmap(Rect rect, BitmapRef bitmap, BitmapMode, Paint foreground, Rotation rotation) override {
@@ -1783,14 +1798,17 @@ void testListNavScrollsClippedListWithinRowEstimate() {
   CHECK_EQ(scrollFills(), 2); // the rebuild paints the track and its thumb
   // Thumb sized by the MEASURED page (6 of 8), not the 10-row estimate: the
   // estimate would make drawListScrollIndicator() drop the indicator entirely.
-  CHECK(hasFill(Rect{477, 0, 3, 150})); // 200 * 6 / 8, at top 0
+  // The track ends with the last whole row (six 32px rows: 192), not at the
+  // list's 200px bottom, so the thumb is 192 * 6 / 8 at top 0.
+  CHECK(hasFill(Rect{477, 0, 3, 192}));
+  CHECK(hasFill(Rect{477, 0, 3, 144}));
 
   // Swipe scrolling reaches the clipped tail instead of snapping back to 0.
   CHECK(nav.scrollBy(nav.pageRows(), 8));
   CHECK_EQ(nav.top, 2); // 8 items - 6 measured rows
   CHECK(build(7));      // the last item draws and takes touches
   CHECK_EQ(nav.top, 2); // list() kept the scrolled viewport
-  CHECK(hasFill(Rect{477, 50, 3, 150})); // thumb tracked the viewport
+  CHECK(hasFill(Rect{477, 48, 3, 144})); // thumb tracked the viewport: 192 * 2 / 8
 
   // The measurement belongs to the row set it was taken on. A caller that
   // reloads its data keeps the same nav. Seven wrapped items still overflow;
@@ -3695,6 +3713,86 @@ void testLvglParityControls() {
   CHECK(draw.countKind(FakeDrawTarget::Op::Text) >= 8u);
 }
 
+// A localized Shift label the key cannot hold is not drawn cut short: an
+// eleven-key row (QwertzDe) leaves its 1.5-unit Shift key less room than an
+// English ten-key row, and "Shift" in a 12px-wide face was drawn "Sh...". The
+// key falls back to its arrow; where the word fits, the word stays.
+void testKeyboardShiftLabelFallsBackToTheArrow() {
+  const BitmapRef arrow = lucideArrowBigUpIcon24();
+  const auto arrows = [&](KeyboardLayoutId id, int16_t charWidth) {
+    FakeDrawTarget draw;
+    draw.charWidth = charWidth;
+    DeviceContext device = makeDevice();
+    InputSnapshot input;
+    InteractionBuffer<56> interactions;
+    Frame<56> frame(draw, device, input, interactions);
+    KeyboardProps props;
+    props.layout = &builtinKeyboardLayout(id, false, false, true, false);
+    props.keyAction = 1;
+    props.shiftLabel = "Shift";
+    props.padding = Insets{0, 0, 0, 0};
+    props.gap = 0;
+    keyboard(frame, Rect{14, 400, 451, 280}, props);
+    size_t n = 0;
+    for (size_t i = 0; i < draw.opCount; ++i) n += draw.ops[i].bitmapData == arrow.data ? 1u : 0u;
+    return n;
+  };
+  // 451px / 11 keys x 1.5 = 61px, 53px inside the button padding.
+  CHECK_EQ(arrows(KeyboardLayoutId::QwertzDe, 10), 0u);  // "Shift" is 50px: the word.
+  CHECK_EQ(arrows(KeyboardLayoutId::QwertzDe, 12), 1u);  // 60px: the arrow, not "Sh...".
+  // 451px / 10 keys x 1.5 = 67px, 59px inside: English keeps the word longer.
+  CHECK_EQ(arrows(KeyboardLayoutId::QwertyEn, 11), 0u);
+  CHECK_EQ(arrows(KeyboardLayoutId::QwertyEn, 12), 1u);
+}
+
+// A letter key always shows its letter. German search under a 10px key gap
+// drew its capital W as "...": eleven keys in 451px leave 31px a key and 23
+// inside the button's padding, and W is 23.2px in the X4 Pro's body face. The
+// rule that keeps a control label from being cut did not reach a key's own
+// label, so the renderer cut it. A letter wider than the padded room takes the
+// key's full width; one wider than the key steps down to the hint's face.
+void testKeyboardLetterIsAlwaysDrawnWhole() {
+  const auto capW = [](int16_t wide, FontId* fontOut) {
+    FakeDrawTarget draw;
+    draw.charWidth = 14;
+    draw.wideChar = 'W';
+    draw.wideCharWidth = wide;
+    draw.narrowFont = FONT_SLOT_SMALL;
+    draw.narrowCharWidth = 10;
+    DeviceContext device = makeDevice();
+    InputSnapshot input;
+    InteractionBuffer<56> interactions;
+    Frame<56> frame(draw, device, input, interactions);
+    KeyboardProps props;
+    props.layout = &builtinKeyboardLayout(KeyboardLayoutId::QwertzDe, true, false, true, false);
+    props.keyAction = 1;
+    props.labelText.font = FONT_SLOT_BODY;
+    props.altText.font = FONT_SLOT_SMALL;
+    props.padding = Insets{0, 0, 0, 0};
+    props.gap = 10;
+    keyboard(frame, Rect{14, 400, 451, 300}, props);
+    for (size_t i = 0; i < draw.opCount; ++i) {
+      const FakeDrawTarget::Op& op = draw.ops[i];
+      if (op.kind != FakeDrawTarget::Op::Text || std::strcmp(op.text, "W") != 0) continue;
+      *fontOut = op.font;
+      TextStyle style;
+      style.font = op.font;
+      return static_cast<int>(op.rect.width) - draw.measureText(op.font, "W", style).width;
+    }
+    return -1000;  // no W drawn at all
+  };
+  FontId font = 0xFF;
+  // 26px: wider than the 23 inside the padding, narrower than the 31px key.
+  CHECK(capW(26, &font) >= 0);
+  CHECK_EQ(font, static_cast<FontId>(FONT_SLOT_BODY));
+  // 34px: wider than the key; the hint's face holds it.
+  CHECK(capW(34, &font) >= 0);
+  CHECK_EQ(font, static_cast<FontId>(FONT_SLOT_SMALL));
+  // A letter that fits is drawn as it always was.
+  CHECK(capW(14, &font) >= 0);
+  CHECK_EQ(font, static_cast<FontId>(FONT_SLOT_BODY));
+}
+
 void testQwertyKeyboardComponent() {
   FakeDrawTarget draw;
   DeviceContext device = makeDevice();
@@ -4586,6 +4684,166 @@ void testHeaderLeadingButton() {
   bare.title = "Settings";
   header(plainFrame, Rect{0, 0, 240, 44}, bare);
   CHECK_EQ(plain.count(), 0u);
+}
+
+// Where a caller may start its own words beside the leading button. CrossPlay's
+// Study draws its card count in the theme's band; it started at title.x, which
+// for a centred title is the band's margin, and "6 LEFT" was drawn over the
+// back arrow. textLeft is where a left-aligned title would start, whatever the
+// title's own alignment.
+void testHeaderReportsWhereWordsStart() {
+  FakeDrawTarget draw;
+  DeviceContext device = makeDevice();
+  InputSnapshot input;
+  const auto layoutOf = [&](const bool centred, const bool styleCentred, const bool drawnButton, const bool button,
+                            const int16_t sidePadding) {
+    InteractionBuffer<8> interactions;
+    Frame<8> frame(draw, device, input, interactions);
+    HeaderProps props;
+    props.title = "";
+    props.centered = centred;
+    if (styleCentred) props.titleText.align = TextAlign::Center;
+    props.sidePadding = sidePadding;
+    if (button) {
+      props.leadingIcon = lucideDeleteIcon28();
+      props.leadingAction = 500;
+      if (drawnButton) {
+        props.leadingStyles.normal.border = Paint::solid(Color::Black);
+        props.leadingStyles.normal.borderWidth = 2;
+      } else {
+        // A bare icon: set, but nothing drawn around it.
+        props.leadingStyles.explicitlySet = true;
+      }
+    }
+    HeaderLayout layout;
+    props.layoutOut = &layout;
+    header(frame, Rect{0, 0, 240, 44}, props);
+    return layout;
+  };
+  for (const bool drawn : {false, true}) {
+    for (const int16_t pad : {static_cast<int16_t>(6), static_cast<int16_t>(18)}) {
+      const HeaderLayout left = layoutOf(false, false, drawn, true, pad);
+      // A left-aligned title starts after the button, and textLeft is its x.
+      CHECK(left.title.x > left.leading.x);
+      CHECK_EQ(left.textLeft, left.title.x);
+      // Centred, by the flag or by the style: the title keeps the band and
+      // starts at the margin, and textLeft is still after the button.
+      for (const bool byStyle : {false, true}) {
+        const HeaderLayout centred = layoutOf(!byStyle, byStyle, drawn, true, pad);
+        CHECK_EQ(centred.title.x, pad);
+        CHECK_EQ(centred.textLeft, left.title.x);
+        CHECK(centred.textLeft > centred.leading.x + centred.leading.width / 2);
+      }
+    }
+  }
+  // No button: nothing to clear, textLeft is the title's own x.
+  const HeaderLayout bare = layoutOf(true, false, false, false, 18);
+  CHECK_EQ(bare.leading.width, 0);
+  CHECK_EQ(bare.textLeft, bare.title.x);
+}
+
+// A band that wants its leading button to mirror its trailing one moves it
+// in, and the title, and where a caller's words may start, move with it.
+void testHeaderLeadingInsetMovesTheButtonAndTheWords() {
+  FakeDrawTarget draw;
+  DeviceContext device = makeDevice();
+  InputSnapshot input;
+  const auto layoutOf = [&](const int16_t inset, const bool centred) {
+    InteractionBuffer<8> interactions;
+    Frame<8> frame(draw, device, input, interactions);
+    HeaderProps props;
+    props.title = "Title";
+    props.centered = centred;
+    props.sidePadding = 16;
+    props.leadingIcon = lucideDeleteIcon28();
+    props.leadingAction = 500;
+    props.leadingStyles.normal.border = Paint::solid(Color::Black);
+    props.leadingStyles.normal.borderWidth = 2;
+    if (inset >= 0) props.leadingInset = inset;
+    HeaderLayout layout;
+    props.layoutOut = &layout;
+    header(frame, Rect{0, 0, 480, 64}, props);
+    CHECK_EQ(interactions.count(), 1u);
+    if (interactions.count() == 1) CHECK(interactions.data()[0].rect.x <= layout.leading.x);
+    return layout;
+  };
+  const HeaderLayout plain = layoutOf(-1, false);
+  CHECK_EQ(plain.leading.x, 4);  // the default is unchanged
+  const HeaderLayout moved = layoutOf(12, false);
+  CHECK_EQ(moved.leading.x, 12);
+  CHECK_EQ(moved.title.x, plain.title.x + 8);
+  CHECK_EQ(moved.textLeft, plain.textLeft + 8);
+  const HeaderLayout centred = layoutOf(12, true);
+  CHECK_EQ(centred.title.x, 16);
+  CHECK_EQ(centred.textLeft, moved.title.x);
+}
+
+// The air between a list's rows and its scroll track is a token. It was a
+// fixed 2px, which beside an outlined row reads as the track touching it.
+void testListScrollGapIsTheAirBesideTheTrack() {
+  const auto rowRight = [](const int16_t gap) {
+    FakeDrawTarget draw;
+    DeviceContext device = makeDevice();
+    InputSnapshot input;
+    InteractionBuffer<16> interactions;
+    Frame<16> frame(draw, device, input, interactions);
+    ListItem items[10]{};
+    for (int i = 0; i < 10; ++i) {
+      items[i].label = "row";
+      items[i].actionValue = static_cast<int16_t>(i);
+    }
+    ListProps props;
+    props.items = items;
+    props.count = 10;
+    props.action = 7;
+    props.rowHeight = 40;
+    if (gap >= 0) props.scrollIndicatorGap = gap;
+    list(frame, Rect{0, 0, 480, 200}, props);
+    int16_t right = -1;
+    bool track = false;
+    for (size_t k = 0; k < draw.opCount; ++k) {
+      const auto& op = draw.ops[k];
+      if (op.kind != FakeDrawTarget::Op::Fill) continue;
+      if (op.rect.height == 40 && op.rect.right() > right) right = op.rect.right();
+      if (op.rect.x == 477 && op.rect.width == 3) track = true;
+    }
+    CHECK(track);  // the track stays at the band's edge either way
+    return right;
+  };
+  CHECK_EQ(rowRight(-1), 475);  // raw list(): 2px of air, as before
+  CHECK_EQ(rowRight(6), 471);
+  CHECK_EQ(rowRight(12), 465);
+
+  // Screen::list() takes it from the theme.
+  FakeDrawTarget draw;
+  DeviceContext device = makeDevice();
+  InputSnapshot input;
+  InteractionBuffer<16> interactions;
+  Frame<16> frame(draw, device, input, interactions);
+  ThemeTokens theme;
+  theme.listScrollGap = 6;
+  theme.listSidePadding = 0;
+  Screen<16> screen(frame, theme);
+  ListItem items[30]{};
+  for (int i = 0; i < 30; ++i) {
+    items[i].label = "row";
+    items[i].actionValue = static_cast<int16_t>(i);
+  }
+  ListProps props;
+  props.items = items;
+  props.count = 30;
+  props.action = 7;
+  screen.list(props);
+  int16_t right = -1;
+  int16_t trackX = -1;
+  for (size_t k = 0; k < draw.opCount; ++k) {
+    const auto& op = draw.ops[k];
+    if (op.kind != FakeDrawTarget::Op::Fill) continue;
+    if (op.rect.width == theme.listScrollWidth && op.rect.height > 20) trackX = op.rect.x;
+    if (op.rect.width > 100 && op.rect.right() > right) right = op.rect.right();
+  }
+  CHECK(trackX > 0);
+  CHECK_EQ(trackX - right, 6);
 }
 
 void testScreenKeyboardUsesResponsiveHeight() {
@@ -6286,6 +6544,8 @@ int main() {
   testEReaderSettingsComponents();
   testLvglParityControls();
   testQwertyKeyboardComponent();
+  testKeyboardShiftLabelFallsBackToTheArrow();
+  testKeyboardLetterIsAlwaysDrawnWhole();
   testLocalizedKeyboardLayout();
   testGermanAndFrenchLetters();
   testCompactLayoutsMatchBuiltin();
@@ -6305,6 +6565,9 @@ int main() {
   testTouchHoldRouter();
   testKeyboardBottomHitOverflow();
   testHeaderLeadingButton();
+  testHeaderReportsWhereWordsStart();
+  testHeaderLeadingInsetMovesTheButtonAndTheWords();
+  testListScrollGapIsTheAirBesideTheTrack();
   testScreenKeyboardUsesResponsiveHeight();
   testResponsiveKeyboardSizing();
   testKeyboardTypography();

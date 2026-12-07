@@ -88,6 +88,18 @@ public:
                             marginBeyondSafeArea(margin.bottom, safe.bottom),
                             marginBeyondSafeArea(margin.left, safe.left)});
   }
+  // Margins measured against the FULL screen frame, for hosts whose chrome is
+  // drawn at absolute renderer coordinates and whose margins already fold the
+  // device's safe area in (they derive from an insets-aware safe-area rect).
+  // setContentMargin() measures from safeRect(); using it with absolute
+  // margins applies the safe area twice. Distinct from
+  // setContentMarginFromScreen(), which takes max(margin, safeArea) per side:
+  // that is the right behaviour for a chrome reservation, but a caller passing
+  // a zero or sub-safe-area margin here means it deliberately wants the full
+  // frame, and must not be inset again.
+  void setContentMarginAbsolute(Insets margin) {
+    content_ = insetClamped(frame_.screen(), margin);
+  }
   void insetContent(Insets margin) {
     content_ = insetClamped(content_, margin);
   }
@@ -155,6 +167,14 @@ public:
 
   void header(const HeaderProps &props,
               LayoutAnchor anchor = LayoutAnchor::Top) {
+    header(props, take(anchor, theme_.headerHeight));
+  }
+
+  // Themed header at an explicit rect, for chrome that positions the band
+  // itself (e.g. a band whose visible top tracks the device safe area while
+  // the layout below keeps its own geometry). Does not consume body space --
+  // pair with takeTop when the band should be reserved.
+  void header(const HeaderProps &props, Rect rect) {
     HeaderProps themed = props;
     if (textStyleUnset(themed.titleText)) {
       themed.titleText = theme_.titleText;
@@ -187,7 +207,7 @@ public:
       componentStyle()->apply(themed.styles);
     }
     themed.minTouchSize = theme_.minTouchSize;
-    ui::header(frame_, take(anchor, theme_.headerHeight), themed);
+    ui::header(frame_, rect, themed);
   }
 
   // Sub-screen chrome: leading back button + centered title, with an optional
@@ -354,6 +374,8 @@ public:
       themed.scrollIndicatorSide = theme_.listScrollSide;
     if (themed.scrollIndicatorInset < 0)
       themed.scrollIndicatorInset = theme_.listScrollInset;
+    if (themed.scrollIndicatorGap < 0)
+      themed.scrollIndicatorGap = theme_.listScrollGap;
     // Rows inset within the band (Lyra pill); the scroll indicator stays at
     // the band's true edge.
     if (themed.rowInset < 0)

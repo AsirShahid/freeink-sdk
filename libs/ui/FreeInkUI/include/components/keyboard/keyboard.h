@@ -658,6 +658,31 @@ void keyboard(Frame<MaxInteractions>& frame, Rect rect, const KeyboardProps& pro
       bp.text.align = TextAlign::Center;
       bp.text.maxLines = 1;
     }
+    // A localized control label is only worth drawing whole. One the key
+    // cannot hold would be cut by the renderer ("Sh..." on an eleven-key row,
+    // where "Shift" is wider than a 1.5-unit key), so it falls back to the
+    // layout's own label, and a Shift key with none draws its arrow below.
+    const int16_t labelRoom = static_cast<int16_t>(keyRect.width - bp.padding.left - bp.padding.right);
+    const auto fits = [&](const char* text) {
+      return frame.target().measureText(bp.text.font, text, bp.text).width <= labelRoom;
+    };
+    if (bp.label && bp.label != label && !fits(bp.label)) bp.label = hasAltHint ? nullptr : label;
+    // A key's own label is always drawn whole. One wider than the room inside
+    // the padding takes the key's full width ("W" is 23.2px in the X4 Pro's
+    // body face, and an eleven-key row at a 10px gap leaves 23 inside the
+    // padding), and one wider than the key itself steps down to the hint's
+    // face. The renderer would otherwise cut it to an ellipsis, and a letter
+    // key would show no letter.
+    if (bp.label && bp.label == label && !fits(bp.label)) {
+      int16_t wide = frame.target().measureText(bp.text.font, bp.label, bp.text).width;
+      if (wide > keyRect.width) {
+        bp.text.font = props.altText.font;
+        wide = frame.target().measureText(bp.text.font, bp.label, bp.text).width;
+      }
+      const int16_t spare = static_cast<int16_t>(keyRect.width > wide ? keyRect.width - wide : 0);
+      bp.padding.left = static_cast<int16_t>(spare / 2);
+      bp.padding.right = static_cast<int16_t>(spare - spare / 2);
+    }
     bp.styles = styles;
     bp.minTouchSize = props.minTouchSize;
     bp.hitPadding.bottom = rowHitOverflow;
@@ -677,8 +702,9 @@ void keyboard(Frame<MaxInteractions>& frame, Rect rect, const KeyboardProps& pro
     button(frame, keyRect, bp);
 
     // Delete, Shift, and the script switch use universal glyphs. Symbol-page
-    // Shift keys keep their explicit "#+=" / "123" labels.
-    const bool iconShift = key.kind == KeyKind::Shift && !key.label && !props.shiftLabel;
+    // Shift keys keep their explicit "#+=" / "123" labels, and a letter-page
+    // Shift key draws the arrow unless a label it can hold was supplied.
+    const bool iconShift = key.kind == KeyKind::Shift && !bp.label;
     if (key.kind == KeyKind::Delete || key.kind == KeyKind::Lang || iconShift) {
       const Paint ink = styles.resolve(frame.stateFor(action, key.value, state)).foreground;
       const int16_t maxSize = keyRect.height < keyRect.width ? keyRect.height : keyRect.width;
