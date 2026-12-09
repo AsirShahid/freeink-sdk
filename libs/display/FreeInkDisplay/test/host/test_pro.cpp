@@ -1444,6 +1444,94 @@ static void testSsd1677BlackPulseTextRestore() {
   assert(red && *red == shown);
 }
 
+// FORK CHANGE: a text page with one black and two gray pixels in its first byte, cleaned up the way the reader
+// does after every page. Returns with reader refresh still on.
+template <class Driver>
+static void showTextPage(Driver& d, EpdBus& bus, Bytes& base) {
+  Bytes lsb(48000, 0), msb(48000, 0);
+  base.assign(48000, 0xff);
+  base[0] = 0x7f;  // pixel 0 black
+  lsb[0] = 0x40;   // pixel 1 gray
+  msb[0] = 0x20;   // pixel 2 gray
+  d.begin(bus);
+  d.display(bus, base.data(), nullptr, RefreshMode::Full, false);
+  d.setReaderRefresh(true);
+  d.beginGrayscale(bus, base.data(), GrayscaleMode::Overlay, RefreshMode::Fast, false);
+  d.writeGrayscalePlaneStrip(bus, GrayPlane::Lsb, lsb.data(), 0, 480);
+  d.writeGrayscalePlaneStrip(bus, GrayPlane::Msb, msb.data(), 0, 480);
+  d.displayGray(bus, base.data(), false, nullptr, false);
+  assert(d._textAa.onPanel());
+  d.cleanupGrayscaleBuffers(bus, base.data());
+}
+
+// Chrome over that page: pixel 0 (black) turns white, pixel 1 (gray) black, pixel 2 (gray) white, plus a black bar.
+static Bytes chromeOverTextPage() {
+  Bytes chrome(48000, 0xff);
+  chrome[0] = 0xbf;
+  std::fill(chrome.begin() + 4000, chrome.begin() + 4100, 0x00);
+  return chrome;
+}
+
+// FORK CHANGE: SSD1677. Chrome painted over a book page inside the reader scope (toolbar, popups, the selection
+// screen) stays Fast, and its RED baseline puts each held gray pixel opposite its target so the Fast drives it.
+// The same paint outside the reader still gets the clean Half.
+static void testSsd1677ReaderChromeStaysFast() {
+  const Bytes chrome = chromeOverTextPage();
+  for (bool reader : {true, false}) {
+    Ssd1677Driver d;
+    EpdBus bus;
+    Bytes base;
+    showTextPage(d, bus, base);
+    assert(d._textAa.shownPageKnown() && d._textAa.shownGray(0) == 0x60);
+    d.setReaderRefresh(reader);
+    bus.clear();
+    d.display(bus, chrome.data(), nullptr, RefreshMode::Fast, false);
+    const Bytes* red = nullptr;
+    uint8_t ctrl1 = 0xff;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x20) break;
+      if (w.command == 0x26) red = &w.bytes;
+      if (w.command == 0x21 && !w.bytes.empty()) ctrl1 = w.bytes[0];
+    }
+    assert(red && red->size() == 48000);
+    if (!reader) {
+      assert(ctrl1 == 0x40 && *red == chrome);  // Half: BYPASS_RED, both planes get the new frame
+      continue;
+    }
+    assert(ctrl1 == 0x00);  // Fast: the differential reads RED
+    // Pixel 0 keeps its shown black and pixel 1 is set white (opposite its black target), so both are driven;
+    // pixel 2 stays black (counted as ink), opposite its white target. Everything else is the shown white page.
+    assert((*red)[0] == 0x5f);
+    for (size_t i = 1; i < red->size(); ++i) assert((*red)[i] == 0xff);
+    assert(!d._textAaRestoreOwed && !d._textAa.onPanel());
+  }
+}
+
+// FORK CHANGE: UC8179. The toolbar's deferred Fast skips display()'s post-AA transition; inside the reader it
+// re-drives every pixel once (OLD = ~target, like the UC8279 X4 sibling) as a DU partial, not the GC Half.
+static void testUc8179ReaderChromeDeferredRedrive() {
+  const Bytes chrome = chromeOverTextPage();
+  for (bool reader : {true, false}) {
+    Uc8179Driver d;
+    EpdBus bus;
+    Bytes base;
+    showTextPage(d, bus, base);
+    assert(d._redriveAfterGray);
+    d.setReaderRefresh(reader);
+    bus.clear();
+    d.displayStart(bus, chrome.data(), nullptr, RefreshMode::Fast, false);
+    assert(d._pendingPartial == reader);  // DU partial inside the reader; outside it the clearing GC Half
+    if (reader) {
+      EpdBus expected;
+      d.streamPlane(expected, 0x10, chrome.data(), /*invert=*/true);
+      assert(lastPlane(bus, 0x10) == expected.writes[0].bytes);
+    }
+    d.displayFinish(bus, chrome.data());
+    assert(!d._redriveAfterGray);
+    free(d._grayBase);
+  }
+}
+
 template<class Driver>
 static void testTextAaAllocationFailure() {
   Driver d;
@@ -1486,6 +1574,8 @@ int main(int argc, char** argv) {
     testUc8179ClearsRecentInk();
     testUc8179DeferredTextRestore();
     testUc8279X4LeavingReaderHalf();
+    testSsd1677ReaderChromeStaysFast();
+    testUc8179ReaderChromeDeferredRedrive();
     testTextAaAllocationFailure<Ssd1677Driver>();
     testTextAaAllocationFailure<Uc8179Driver>();
     testTextAaAllocationFailure<Uc8279X4Driver>();

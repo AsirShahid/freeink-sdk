@@ -55,6 +55,12 @@ public:
   // Ink is the complement of the shown B/W page while onPanel() && !active().
   // begin() and stage() keep it; beginWindow() changes it before its upload.
   const uint8_t *ink() const { return _storage + _size * 3; }
+  // FORK CHANGE: true while base() and ink() describe the page on the panel; begin() replaces base() with the
+  // next page, so not while one is staged.
+  bool shownPageKnown() const { return _onPanel && !_active; }
+  // Gray pixels of the shown page (with or without hold-gray): its B/W baseline counts gray as white and ink
+  // counts it as ink. A B/W window clears both inside it. Valid while shownPageKnown().
+  uint8_t shownGray(uint32_t i) const { return static_cast<uint8_t>(_storage[i] & _storage[_size * 3 + i]); }
   void invalidate() {
     _active = _onPanel = _history = _chargeValid = false;
     _window = {};

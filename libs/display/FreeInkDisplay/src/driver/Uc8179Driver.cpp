@@ -441,6 +441,11 @@ bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* p
       // Full/forced-first flash retains the known absolute-from-white behavior.
       bus.fillPlane(CMD_DTM1, 0xFF, _tresH, _wb);
     }
+  } else if (_redriveAfterGray) {
+    // FORK CHANGE: display() routes a post-AA Fast through stock's transition, but a deferred Fast (the reader's
+    // toolbar chrome) comes straight here. Re-drive every pixel once, as the UC8279 X4 sibling does, so held gray
+    // text edges reach their B/W target instead of diffing against a baseline that counts them as black.
+    streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
   }
   // (Ordinary Fast: OLD still holds the previous frame from displayFinish.)
   // A completed ordinary refresh supersedes any pending post-AA transition.

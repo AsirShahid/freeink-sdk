@@ -828,18 +828,27 @@ bool Ssd1677Driver::refreshReadsRed(const uint8_t* prev, RefreshMode mode) const
          (mode == RefreshMode::Fast || _cfg.blackPulseClean);
 }
 
-void Ssd1677Driver::restoreTextAaBaseline(EpdBus& bus, bool needOldPlane) {
+void Ssd1677Driver::restoreTextAaBaseline(EpdBus& bus, bool needOldPlane, const uint8_t* target) {
   if (!_textAaRestoreOwed) return;
   _textAaRestoreOwed = false;
   if (!needOldPlane) return;
   // Ink is the complement of the shown page; stage() may already hold new planes.
+  // FORK CHANGE: ink counts gray pixels as black, so a Fast differential would never drive a gray pixel whose
+  // new target is black, and it stays gray on the new screen. With the target known, a gray pixel's old value
+  // is set opposite to its target instead, so every gray pixel is driven to black or white. Solid pixels keep
+  // the shown page as their baseline and are driven only where they change.
+  const bool grayKnown = target && _textAa.shownPageKnown();
   setRamArea(bus, 0, 0, _w, _h);
   bus.cmd(CMD_WRITE_RAM_RED);
   auto txn = bus.beginTxn();
   uint8_t chunk[128];
   for (uint32_t offset = 0; offset < _bufferSize; offset += sizeof(chunk)) {
     const uint16_t count = _bufferSize - offset < sizeof(chunk) ? _bufferSize - offset : sizeof(chunk);
-    for (uint16_t i = 0; i < count; ++i) chunk[i] = static_cast<uint8_t>(~_textAa.ink()[offset + i]);
+    for (uint16_t i = 0; i < count; ++i) {
+      uint8_t old = static_cast<uint8_t>(~_textAa.ink()[offset + i]);
+      if (grayKnown) old |= static_cast<uint8_t>(_textAa.shownGray(offset + i) & ~target[offset + i]);
+      chunk[i] = old;
+    }
     txn.writeBytes(chunk, count);
   }
 }
@@ -851,7 +860,9 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   if (mode == RefreshMode::Fast && _textAaRestoreOwed && !_readerRefresh && prev == nullptr &&
       (BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4Pro || BoardConfig::isX4Classic()))
     mode = RefreshMode::Half;
-  restoreTextAaBaseline(bus, refreshReadsRed(prev, mode));
+  // FORK CHANGE: a Fast that stays Fast (inside the reader: its chrome, popups, the selection screen) drives the
+  // held gray pixels too; see restoreTextAaBaseline().
+  restoreTextAaBaseline(bus, refreshReadsRed(prev, mode), mode == RefreshMode::Fast ? fb : nullptr);
   _textAa.invalidate();
   _piccoAbsoluteRetained = false;
   const bool cold = _needsInitialFull;

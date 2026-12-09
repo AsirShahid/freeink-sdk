@@ -173,7 +173,8 @@ class Ssd1677Driver : public PanelDriver {
   bool refreshReadsRed(const uint8_t* prev, RefreshMode mode) const;
   // Writes the shown text page into RED if owed and needed. Call before
   // _textAa.invalidate().
-  void restoreTextAaBaseline(EpdBus& bus, bool needOldPlane);
+  // FORK CHANGE: target, when given, is the frame about to be shown by a Fast differential; see the definition.
+  void restoreTextAaBaseline(EpdBus& bus, bool needOldPlane, const uint8_t* target = nullptr);
   void writeGrayRam(EpdBus& bus, uint8_t command, const uint8_t* data, uint16_t len);
   void initController(EpdBus& bus);
   void setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
