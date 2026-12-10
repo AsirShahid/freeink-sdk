@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "SecureClient.h"
+#include "SecureNetTrace.h"
 
 namespace freeink {
 
@@ -256,6 +257,9 @@ class SecureHttpClient {
       if (!readHeaderLine(*_conn, line, headerDeadline, headerBytes, skipped, false, shouldAbort)) {
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
+        if (!_aborted && !isAborted(shouldAbort)) {
+          netTracef("no response from %s within %lu ms of the request", _host.c_str(), (unsigned long)_timeoutMs);
+        }
         return -1;
       }
       // "HTTP/1.1 200 OK" — the status code starts at offset 9.
@@ -696,8 +700,15 @@ class SecureHttpClient {
       const size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
       const int n = c.read(buf, want);
       if (n <= 0) {
-        if (!c.connected() && c.available() == 0) return false;
-        if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
+        if (!c.connected() && c.available() == 0) {
+          netTracef("%s closed the connection with %u body bytes still to come", _host.c_str(), (unsigned)remaining);
+          return false;
+        }
+        if (static_cast<int32_t>(millis() - deadline) >= 0) {
+          netTracef("no body bytes from %s for %lu ms, %u still to come", _host.c_str(), (unsigned long)_timeoutMs,
+                    (unsigned)remaining);
+          return false;
+        }
         delay(2);
         continue;
       }
@@ -717,7 +728,10 @@ class SecureHttpClient {
       const int n = c.read(buf, sizeof(buf));
       if (n <= 0) {
         if (!c.connected() && c.available() == 0) return true;
-        if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
+        if (static_cast<int32_t>(millis() - deadline) >= 0) {
+          netTracef("no body bytes from %s for %lu ms", _host.c_str(), (unsigned long)_timeoutMs);
+          return false;
+        }
         delay(2);
         continue;
       }

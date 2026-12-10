@@ -2,6 +2,8 @@
 
 #include <Network.h>
 
+#include "SecureNetTrace.h"
+
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
 // integration point for the TLS 1.3 transport.
@@ -89,9 +91,11 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   _tcpConnected = false;
   if (!_transport.connect(host, port)) {
     if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
+    netTracef("TCP connect to %s:%u failed after %lu ms", host, port, (unsigned long)(millis() - started));
     return 0;
   }
   _tcpConnected = true;
+  const uint32_t tcpMs = millis() - started;
   if (abortRequested()) {
     _transport.stop();
     return 0;
@@ -100,6 +104,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   auto* ctx = wolfSSL_CTX_new(static_cast<WOLFSSL_METHOD*>(method));
   if (!ctx) {
     if (Serial) Serial.printf("[SecureClient] CTX alloc failed (%s), free heap %u\n", label, (unsigned)ESP.getFreeHeap());
+    netTracef("TLS context alloc failed for %s: free heap %u, max block %u", host, (unsigned)ESP.getFreeHeap(),
+              (unsigned)ESP.getMaxAllocHeap());
     _transport.stop();
     return 0;
   }
@@ -117,6 +123,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   auto* ssl = wolfSSL_new(ctx);
   if (!ssl) {
     if (Serial) Serial.printf("[SecureClient] SSL alloc failed (%s), free heap %u\n", label, (unsigned)ESP.getFreeHeap());
+    netTracef("TLS session alloc failed for %s: free heap %u, max block %u", host, (unsigned)ESP.getFreeHeap(),
+              (unsigned)ESP.getMaxAllocHeap());
     stop();
     return 0;
   }
@@ -155,6 +163,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     const int err = wolfSSL_get_error(ssl, ret);
     if (!isWantIo(err)) {
       if (Serial) Serial.printf("[SecureClient] wolfSSL_connect failed (%s): %d\n", label, err);
+      netTracef("TLS handshake with %s failed (%s): error %d after %lu ms, max block %u", host, label, err,
+                (unsigned long)(millis() - started - tcpMs), (unsigned)ESP.getMaxAllocHeap());
       stop();
       return 0;
     }
@@ -168,6 +178,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
         Serial.printf("[SecureClient] handshake timeout (%s): last err %d, transport %s, free heap %u\n", label, err,
                       _transport.connected() ? "up" : "down", (unsigned)ESP.getFreeHeap());
       }
+      netTracef("TLS handshake with %s timed out after %lu ms (%s): last error %d, transport %s", host,
+                (unsigned long)(millis() - started - tcpMs), label, err, _transport.connected() ? "up" : "down");
       stop();
       return 0;
     }
@@ -177,6 +189,20 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   if (Serial) {
     Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms\n", label, wolfSSL_get_version(ssl),
                   wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started));
+  }
+  {
+    TlsHandshakeInfo info;
+    info.host = host;
+    info.tcpMs = tcpMs;
+    info.handshakeMs = millis() - started - tcpMs;
+    info.version = wolfSSL_get_version(ssl);
+    info.cipher = wolfSSL_get_cipher(ssl);
+#if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER) && defined(HAVE_MAX_FRAGMENT)
+    // Below MAX_RECORD_SIZE only when the peer acknowledged the cap asked for
+    // above; a peer that ignored it leaves the full 16 KB.
+    info.maxFragment = ssl->max_fragment < MAX_RECORD_SIZE ? static_cast<uint16_t>(ssl->max_fragment) : 0;
+#endif
+    noteTlsHandshake(info);
   }
   return 1;
 }
@@ -202,6 +228,7 @@ void SecureClient::reserveFullRecord() {
     recordReservationOwner.store(nullptr);
     if (Serial) Serial.printf("[SecureClient] no full-record buffer, max block %u\n",
                               (unsigned)ESP.getMaxAllocHeap());
+    netTracef("no 16 KB TLS record buffer: max block %u", (unsigned)ESP.getMaxAllocHeap());
   }
 #endif
 }
@@ -228,6 +255,7 @@ int SecureClient::connect(const char* host, uint16_t port) {
   // and abort with a fatal handshake_failure alert. Retry with an explicit
   // TLS 1.2 ClientHello before giving up.
   if (Serial) Serial.println("[SecureClient] retrying with TLS 1.2-only handshake");
+  netTracef("retrying %s with a TLS 1.2-only handshake", host);
   return connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2");
 }
 
@@ -262,6 +290,10 @@ int SecureClient::read(uint8_t* buf, size_t size) {
     Serial.printf("[SecureClient] read failed: %d, free heap %u, max block %u\n", err, (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getMaxAllocHeap());
   }
+  // -125 is MEMORY_E (no heap for the next record); -308 SOCKET_ERROR_E and
+  // -397 SOCKET_PEER_CLOSED_E are the link or the peer.
+  netTracef("TLS read failed mid-body: error %d, free heap %u, max block %u", err, (unsigned)ESP.getFreeHeap(),
+            (unsigned)ESP.getMaxAllocHeap());
   _connected = false;
   return -1;
 }
@@ -305,6 +337,7 @@ bool hostResolves(const char* host) {
   IPAddress ip;
   if (Network.hostByName(host, ip) == 1) return true;
   if (Serial) Serial.printf("[SecureNet] DNS lookup failed: %s\n", host);
+  netTracef("DNS lookup failed: %s", host);
   return false;
 }
 
